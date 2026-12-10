@@ -1,0 +1,130 @@
+name: Sync Upstream Fork
+
+on:
+  schedule:
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: sync-upstream-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'xander1421/open-gpu-kernel-modules'
+    runs-on: ubuntu-latest
+    env:
+      UPSTREAM_REPO: https://github.com/NVIDIA/open-gpu-kernel-modules.git
+      UPSTREAM_BRANCH: main
+      TARGET_BRANCH: main
+      SYNC_BRANCH: chore/sync-upstream
+      GH_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET_BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Fetch upstream and check divergence
+        id: check
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM_REPO" 2>/dev/null || git remote set-url upstream "$UPSTREAM_REPO"
+          git fetch upstream "$UPSTREAM_BRANCH"
+
+          ahead_count=$(git rev-list --count "HEAD..upstream/$UPSTREAM_BRANCH")
+          upstream_sha=$(git rev-parse --short "upstream/$UPSTREAM_BRANCH")
+          echo "ahead_count=$ahead_count" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+          echo "Upstream commits ahead of fork ${TARGET_BRANCH}: ${ahead_count} (${upstream_sha})"
+
+      - name: Sync upstream or open PR
+        if: steps.check.outputs.ahead_count != '0'
+        run: |
+          set -euo pipefail
+          UPSTREAM_SHA="${{ steps.check.outputs.upstream_sha }}"
+          OPEN_ISSUE_TITLE="Upstream sync blocked (${TARGET_BRANCH})"
+
+          report_blocker() {
+            local body="$1"
+            local existing
+            existing=$(gh issue list --state open --search "in:title \"${OPEN_ISSUE_TITLE}\"" --json number --jq '.[0].number // empty')
+            if [[ -n "$existing" ]]; then
+              gh issue comment "$existing" --body "$body"
+            else
+              gh issue create --title "$OPEN_ISSUE_TITLE" --body "$body"
+            fi
+          }
+
+          if git merge-base --is-ancestor HEAD "upstream/$UPSTREAM_BRANCH"; then
+            set +e
+            push_out=$(git push origin "upstream/$UPSTREAM_BRANCH:refs/heads/$TARGET_BRANCH" 2>&1)
+            push_rc=$?
+            set -e
+            echo "$push_out"
+            if [[ $push_rc -ne 0 ]]; then
+              report_blocker "$(printf 'Fast-forward sync to `%s` failed:\n\n```\n%s\n```' "$UPSTREAM_SHA" "$push_out")"
+              exit 1
+            fi
+            exit 0
+          fi
+
+          git checkout -B "$SYNC_BRANCH" "$TARGET_BRANCH"
+          set +e
+          git merge --no-commit --no-ff "upstream/$UPSTREAM_BRANCH"
+          merge_rc=$?
+          set -e
+
+          if [[ $merge_rc -ne 0 ]]; then
+            remaining=$(git diff --name-only --diff-filter=U)
+            git merge --abort || true
+            report_blocker "$(printf 'Automated upstream sync to `%s` (`upstream/%s`) hit merge conflicts on:\n\n```\n%s\n```\n\nResolve locally:\n```bash\ngit fetch upstream %s && git merge upstream/%s && git push origin %s\n```' "$UPSTREAM_SHA" "$UPSTREAM_BRANCH" "$remaining" "$UPSTREAM_BRANCH" "$UPSTREAM_BRANCH" "$TARGET_BRANCH")"
+            exit 1
+          fi
+
+          if [[ -n "$(git status --porcelain)" ]]; then
+            git commit -m "chore/sync: merge upstream ${UPSTREAM_BRANCH} (${UPSTREAM_SHA})"
+          elif [[ "$(git rev-parse HEAD)" == "$(git rev-parse "$TARGET_BRANCH")" ]]; then
+            echo "No effective diff after merge."
+            exit 0
+          fi
+
+          git fetch origin "$SYNC_BRANCH" 2>/dev/null || true
+          set +e
+          push_out=$(git push --force-with-lease origin "HEAD:${SYNC_BRANCH}" 2>&1)
+          push_rc=$?
+          set -e
+          echo "$push_out"
+
+          if [[ $push_rc -ne 0 ]]; then
+            if echo "$push_out" | grep -q "workflow"; then
+              report_blocker "$(printf 'Upstream `%s` (`%s`) modifies `.github/workflows/`, which `GITHUB_TOKEN` cannot push without `SYNC_PAT` (`workflow` scope).\n\nSync locally with:\n```bash\ngit fetch upstream %s && git merge upstream/%s && git push origin %s\n```' "$UPSTREAM_BRANCH" "$UPSTREAM_SHA" "$UPSTREAM_BRANCH" "$UPSTREAM_BRANCH" "$TARGET_BRANCH")"
+            else
+              report_blocker "$(printf 'Failed pushing `%s` (`%s`):\n\n```\n%s\n```' "$SYNC_BRANCH" "$UPSTREAM_SHA" "$push_out")"
+            fi
+            exit 1
+          fi
+
+          pr_num=$(gh pr list --state open --head "$SYNC_BRANCH" --base "$TARGET_BRANCH" --json number --jq '.[0].number // empty')
+          pr_body="Automated sync of \`NVIDIA/open-gpu-kernel-modules@${UPSTREAM_BRANCH}\` (\`${UPSTREAM_SHA}\`, \`${{ steps.check.outputs.ahead_count }}\` commit(s) ahead).
+
+- Review changes and check fork patches before merging into \`${TARGET_BRANCH}\`."
+
+          if [[ -z "$pr_num" ]]; then
+            gh pr create --base "$TARGET_BRANCH" --head "$SYNC_BRANCH" \
+              --title "chore/sync: upstream ${UPSTREAM_BRANCH} (${UPSTREAM_SHA})" \
+              --body "$pr_body"
+          else
+            gh pr edit "$pr_num" \
+              --title "chore/sync: upstream ${UPSTREAM_BRANCH} (${UPSTREAM_SHA})" \
+              --body "$pr_body"
+          fi
