@@ -115,9 +115,8 @@ jobs:
           fi
 
           pr_num=$(gh pr list --state open --head "$SYNC_BRANCH" --base "$TARGET_BRANCH" --json number --jq '.[0].number // empty')
-          pr_body="Automated sync of \`NVIDIA/open-gpu-kernel-modules@${UPSTREAM_BRANCH}\` (\`${UPSTREAM_SHA}\`, \`${{ steps.check.outputs.ahead_count }}\` commit(s) ahead).
-
-- Review changes and check fork patches before merging into \`${TARGET_BRANCH}\`."
+          pr_body=$(printf 'Automated sync of `NVIDIA/open-gpu-kernel-modules@%s` (`%s`, `%s` commit(s) ahead).\n\n- Review changes and check fork patches before merging into `%s`.' \
+            "$UPSTREAM_BRANCH" "$UPSTREAM_SHA" "${{ steps.check.outputs.ahead_count }}" "$TARGET_BRANCH")
 
           if [[ -z "$pr_num" ]]; then
             gh pr create --base "$TARGET_BRANCH" --head "$SYNC_BRANCH" \
